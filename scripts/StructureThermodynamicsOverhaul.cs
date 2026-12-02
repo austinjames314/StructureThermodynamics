@@ -133,6 +133,7 @@ namespace StructureThermodynamicsOverhaul.scripts
 
                 else if (new KeyboardShortcut(KeyCode.F8).IsDown())
                 {
+                    conductionNetwork.LogShutterSurfaces();
                     debugAnalysis = true;
                     markForStructureAnalysis();
                 }

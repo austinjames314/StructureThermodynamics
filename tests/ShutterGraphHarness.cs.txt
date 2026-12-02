@@ -1,0 +1,164 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Diagnostics;
+using StructureThermodynamicsOverhaul.scripts;
+
+namespace UnityEngine {
+    public struct Vector3 {
+        public float x,y,z;
+        public Vector3(float x,float y,float z){this.x=x;this.y=y;this.z=z;}
+        public static Vector3 forward => new Vector3(0,0,1);
+    }
+}
+public struct Grid3 : IEquatable<Grid3> {
+    public int x,y,z;
+    public Grid3(float x,float y,float z){this.x=(int)x;this.y=(int)y;this.z=(int)z;}
+    public static Grid3 operator +(Grid3 a,Grid3 b)=>new Grid3(a.x+b.x,a.y+b.y,a.z+b.z);
+    public bool Equals(Grid3 b)=>x==b.x&&y==b.y&&z==b.z;
+    public override bool Equals(object b)=>b is Grid3 g&&Equals(g);
+    public override int GetHashCode()=>HashCode.Combine(x,y,z);
+}
+public struct Rotation {
+    public UnityEngine.Vector3 normal;
+    public static UnityEngine.Vector3 operator *(Rotation q,UnityEngine.Vector3 v)=>q.normal;
+}
+public class Structure {
+    public string PrefabName;
+    public UnityEngine.Vector3 Position;
+    public Grid3 LocalGrid;
+    public int CurrentBuildStateIndex=1;
+    public List<object> BuildStates=new List<object>{null,null};
+    public Rotation Rotation;
+}
+public class ShutteredWindow : Structure { public bool IsOpen; }
+public class WorldGrid { public Grid3 Value; }
+public class Room { public long RoomId; public List<WorldGrid> Grids=new List<WorldGrid>(); }
+public class Atmosphere { }
+public class RoomController { public static World World=new World(); public List<Room> Rooms=new List<Room>(); }
+public class World {
+    public RoomController RoomController;
+    public List<Room> Rooms=>RoomController.Rooms;
+    public World(){ }
+    public Atmosphere GetAtmosphereLocal(WorldGrid grid)=>new Atmosphere();
+    public World AtmosphericsController=>this;
+}
+public static class GridController {
+    public static List<Structure> AllStructuresPool=new List<Structure>();
+    public static World World=new World();
+}
+public class ConductionNetwork {
+    private static Node dummyNode=new Node(Node.Type.Dummy);
+    private static readonly Grid3[] adjGridVectors={new Grid3(20,0,0),new Grid3(-20,0,0),new Grid3(0,20,0),new Grid3(0,-20,0),new Grid3(0,0,20),new Grid3(0,0,-20)};
+    private List<Node> wordNodes=new List<Node>();
+    private Dictionary<long,List<Node>> roomNodes=new Dictionary<long,List<Node>>();
+    private Dictionary<long,Room> allRoomsDictionary=new Dictionary<long,Room>();
+    private Dictionary<long,List<Atmosphere>> roomAtmosphereDictionary=new Dictionary<long,List<Atmosphere>>();
+    private List<object> averageRoomConduits=new List<object>();
+    private Dictionary<long,object> thermalChannels=new Dictionary<long,object>();
+    private bool thermalsCalculated;
+    private Stopwatch debugTimer=new Stopwatch();
+    private ManualResetEventSlim done=new ManualResetEventSlim();
+    private void PostNodeUpdate(){thermalsCalculated=true;done.Set();}
+    // PRODUCTION_METHODS
+
+    static int passed;
+    static void Check(bool ok,string label){if(!ok)throw new Exception(label);passed++;}
+    static void Near(float actual,float expected,string label){Check(Math.Abs(actual-expected)<0.00001f,label+": "+actual+" != "+expected);}
+    static Structure Panel(string prefab,Grid3 cell,int face,bool open=false,bool complete=true){
+        Grid3 d=adjGridVectors[face];
+        Structure s=prefab=="StructureCompositeWindowShutter"?new ShutteredWindow{IsOpen=open}:new Structure();
+        s.PrefabName=prefab;s.LocalGrid=cell;
+        s.Position=new UnityEngine.Vector3((cell.x+d.x/2)/10f,(cell.y+d.y/2)/10f,(cell.z+d.z/2)/10f);
+        // Fixture: local +Z points from the mounting plane into the owning
+        // cell, matching a face-mounted panel's assumed visible-side sign.
+        s.Rotation=new Rotation{normal=new UnityEngine.Vector3(-d.x/20f,-d.y/20f,-d.z/20f)};
+        s.BuildStates=new List<object>{null,null,null,null};
+        s.CurrentBuildStateIndex=complete?3:2;
+        return s;
+    }
+    static ConductionNetwork Build(List<Structure> panels,params (long id,Grid3 cell)[] rooms){
+        GridController.AllStructuresPool=panels;
+        var rc=new RoomController();RoomController.World.RoomController=rc;
+        foreach(var group in rooms.GroupBy(r=>r.id))rc.Rooms.Add(new Room{RoomId=group.Key,Grids=group.Select(r=>new WorldGrid{Value=r.cell}).ToList()});
+        var g=new ConductionNetwork();g.ThermalResistancesUpdate();
+        Check(g.done.Wait(5000),"graph rebuild completes");
+        return g;
+    }
+    static float[] RoomR(ConductionNetwork g,long room){
+        return g.roomNodes[room].SelectMany(n=>n.links).Where(l=>l.type==Link.Type.Radiation).Select(l=>l.resistance).OrderBy(x=>x).ToArray();
+    }
+    static void FaceCases(){
+        for(int face=0;face<6;face++){
+            Grid3 center=new Grid3(0,0,0),outside=adjGridVectors[face];
+            foreach(bool open in new[]{true,false}){
+                var panel=Panel("StructureCompositeWindowShutter",center,face,open);
+                var graph=Build(new List<Structure>{panel},(1,center),(2,outside));
+                Near(RoomR(graph,1).Single(),open?.3125f:2.5f,"covered face "+face+" open="+open);
+                Near(RoomR(graph,2).Single(),.3125f,"opposite glass face "+face);
+                var bulk=graph.wordNodes.SelectMany(n=>n.links).Distinct().Where(l=>l.type==Link.Type.BulkConduction).ToArray();
+                Near(bulk.Single().resistance,.025f,"glass bulk unchanged "+face);
+            }
+        }
+        var partial=Build(new List<Structure>{Panel("StructureCompositeWindowShutter",new Grid3(),4,false,false)},(1,new Grid3()),(2,new Grid3(0,0,20)));
+        Near(RoomR(partial,1).Single(),.7f/.8f/4,"unfinished closed shutter remains glass");
+    }
+    static void MixedAndNeighborCases(){
+        var center=new Grid3();
+        var shutter=Panel("StructureCompositeWindowShutter",center,0,false);
+        var controller=Panel("StructureCompositeWindowShutterController",center,2);
+        foreach(var order in new[]{new List<Structure>{shutter,controller},new List<Structure>{controller,shutter}}){
+            var graph=Build(order,(1,center),(2,new Grid3(20,0,0)),(3,new Grid3(0,20,0)));
+            var inside=RoomR(graph,1);Near(inside[0],1f/.9f/4,"controller remains Composite");Near(inside[1],2.5f,"shutter does not inherit controller material");
+            Near(RoomR(graph,2).Single(),.3125f,"mixed cell glass reverse");
+            Near(RoomR(graph,3).Single(),1f/.9f/4,"mixed cell composite reverse");
+        }
+        // Adjacent cells: one shutter facing a plain-window panel. Both
+        // construction orders exercise computed and not-yet-computed paths.
+        var a=Panel("StructureCompositeWindowShutter",center,4,false);
+        var b=Panel("StructureCompositeWindow",new Grid3(0,0,20),5);
+        foreach(var order in new[]{new List<Structure>{a,b},new List<Structure>{b,a}}){
+            var graph=Build(order,(1,center),(2,new Grid3(0,0,20)));
+            Near(RoomR(graph,1).Single(),2.5f,"paired panels: covered face");
+            Near(RoomR(graph,2).Single(),.3125f,"paired panels: plain glass face");
+        }
+        // A shutter on a side face must retain its own emissivity when an
+        // adjacent cell supplies the room connection to its reverse surface.
+        a=Panel("StructureCompositeWindowShutter",center,4,false);
+        b=Panel("StructureCompositeWall",new Grid3(0,0,20),0);
+        foreach(var order in new[]{new List<Structure>{a,b},new List<Structure>{b,a}}){
+            var graph=Build(order,(1,center),(2,new Grid3(0,0,20)));
+            Near(RoomR(graph,1).Single(),2.5f,"adjacent-cell covered face");
+            Near(RoomR(graph,2).Max(),.3125f,"adjacent-cell glass reverse");
+        }
+    }
+    static void RefreshAndDefaults(){
+        var panel=Panel("StructureCompositeWindowShutter",new Grid3(),4,true);
+        var panels=new List<Structure>{panel};
+        Near(RoomR(Build(panels,(1,new Grid3())),1).Single(),.3125f,"open initial");
+        ((ShutteredWindow)panel).IsOpen=false;
+        Near(RoomR(Build(panels,(1,new Grid3())),1).Single(),2.5f,"close + rebuild");
+        ((ShutteredWindow)panel).IsOpen=true;
+        Near(RoomR(Build(panels,(1,new Grid3())),1).Single(),.3125f,"reopen + rebuild");
+        foreach(var item in new[]{("StructureCompositeWindow",.8f),("StructureCompositeWall",.9f),("StructureWallLargePanel",.1f),("StructureCompositeWindowShutterController",.9f)}){
+            var g=Build(new List<Structure>{Panel(item.Item1,new Grid3(),4)},(1,new Grid3()),(2,new Grid3(0,0,20)));
+            Near(RoomR(g,1).Single(),1f/item.Item2/4,item.Item1+" front");Near(RoomR(g,2).Single(),1f/item.Item2/4,item.Item1+" back");
+        }
+    }
+    static void SavedArrangement(){
+        var shutter=Panel("StructureCompositeWindowShutter",new Grid3(0,0,-10),4,false);
+        var glass=Panel("StructureCompositeWindow",new Grid3(0,0,10),5);
+        var controller=Panel("StructureCompositeWindowShutterController",new Grid3(20,0,10),5);
+        var flat=Panel("StructureWallLargePanel",new Grid3(20,0,-10),4);
+        foreach(var order in new[]{new List<Structure>{shutter,glass,controller,flat},new List<Structure>{flat,controller,glass,shutter}}){
+            var graph=Build(order,(1,new Grid3(0,0,10)),(1,new Grid3(20,0,10)),(2,new Grid3(0,0,-10)),(2,new Grid3(20,0,-10)));
+            var inside=RoomR(graph,1);var outside=RoomR(graph,2);
+            Near(inside[0],1f/.9f/4,"saved assembly controller inside");
+            Near(inside[1],.3125f,"saved assembly glass inside");
+            Near(outside[0],2.5f,"saved assembly shutter outside");
+            Near(outside[1],2.5f,"saved assembly flat steel outside");
+        }
+    }
+    public static void Main(){FaceCases();MixedAndNeighborCases();RefreshAndDefaults();SavedArrangement();Console.WriteLine("PASS: "+passed+" graph/state/material checks");}
+}
